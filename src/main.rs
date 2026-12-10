@@ -111,7 +111,7 @@ fn hints(path: &str, file: Option<&Path>) {
                 exit(1);
             }
         },
-        None => build::hints(title.program_id()),
+        None => build::hints(title.program_id(), None),
     };
     let hash = build::code_hash(program);
     hinted.extend(build::bundled(title.program_id(), hash));
@@ -285,7 +285,7 @@ fn analyze(path: &str) {
     let module_count = programs.len() - 1;
     let start = std::time::Instant::now();
     let mut analyses: Vec<Analysis> = programs.iter().map(|(_, program)| discover::analyze(program)).collect();
-    let functions = build::apply_hints(&title, &mut programs, &mut analyses);
+    let functions = build::apply_hints(&title, &mut programs, &mut analyses, None);
     let elapsed = start.elapsed();
 
     println!("title       {}, {} modules", title.exheader.title, module_count);

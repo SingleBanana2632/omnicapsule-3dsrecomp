@@ -87,7 +87,7 @@ pub fn generate(
     }
 
     let mut analyses: Vec<Analysis> = programs.iter().map(|(_, program)| discover::analyze(program)).collect();
-    let functions = apply_hints(&title, &mut programs, &mut analyses);
+    let functions = apply_hints(&title, &mut programs, &mut analyses, Some(&dir));
     if functions > 0 {
         events(Event::Note(format!("{functions} of the places Zakuro interpreted start new functions")));
     }
@@ -166,12 +166,12 @@ pub fn build(rom: &Path, options: &Options, events: &(dyn Fn(Event) + Sync)) -> 
 /// spots outside the known funcs start new ones, found by analyzing the exe again, returns how many
 /// a spot inside one adds nothing, discovery already labels every way in (branch targets, returns from calls and svcs)
 /// zakuro used to log where it finished a block the budget didn't cover, which as labels split hot loops into single instrs, oops
-pub fn apply_hints(title: &Title, programs: &mut [(String, Program)], analyses: &mut [Analysis]) -> usize {
+pub fn apply_hints(title: &Title, programs: &mut [(String, Program)], analyses: &mut [Analysis], dir: Option<&Path>) -> usize {
     let Some(index) = programs.iter().position(|(name, _)| name == "executable") else { return 0 };
     let program = &mut programs[index].1;
     let text = program.text.base..program.text.end();
     // this player's and everyone's who ran the same code
-    let mut hinted = hints(title.program_id());
+    let mut hinted = hints(title.program_id(), dir);
     hinted.extend(bundled(title.program_id(), code_hash(program)));
     hinted.retain(|&address| text.contains(&(address & !1)));
     hinted.sort_unstable();
@@ -205,10 +205,18 @@ pub fn new_functions(analysis: &Analysis, hinted: &[u32]) -> Vec<u32> {
 }
 
 /// addrs zakuro wrote next to a title's lib, ones it interpreted for lack of code, odd for Thumb
-pub fn hints(program_id: u64) -> Vec<u32> {
-    let Some(dir) = abi::library_dir() else { return Vec::new() };
-    let path = dir.join(abi::library_name(program_id)).with_extension("hints");
-    std::fs::read_to_string(path).map(|text| read_hints(&text)).unwrap_or_default()
+/// the lib in the build's dir comes first, then the installed one
+pub fn hints(program_id: u64, dir: Option<&Path>) -> Vec<u32> {
+    hints_from(&[dir, abi::library_dir().as_deref()], program_id)
+}
+
+/// the addrs in the title's hints file in the first of dirs that has one
+fn hints_from(dirs: &[Option<&Path>], program_id: u64) -> Vec<u32> {
+    dirs.iter()
+        .flatten()
+        .find_map(|dir| std::fs::read_to_string(dir.join(abi::library_name(program_id)).with_extension("hints")).ok())
+        .map(|text| read_hints(&text))
+        .unwrap_or_default()
 }
 
 /// the addrs in a hints file
@@ -354,5 +362,50 @@ mod tests {
 
         std::fs::remove_dir_all(dir).unwrap();
         std::fs::remove_file(path).unwrap();
+    }
+
+    /// a build into its own folder reads the hints written next to the lib there
+    #[test]
+    fn hints_next_to_the_lib_in_the_build_dir_are_used() {
+        // the entry func, a filler word that keeps the gap scan off, then a func nothing leads to
+        let code = bytes(&[0xE3A0_0000, 0xE12F_FF1E, 0xFFFF_FFFF, 0xE3A0_0001, 0xE12F_FF1E]);
+        let path = rom("generate-dir-hints", &code, &[]);
+        let dir = std::env::temp_dir().join(format!("3dsrecomp-dir-hints-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let name = abi::library_name(Title::load(&path).unwrap().program_id());
+        std::fs::write(dir.join(name).with_extension("hints"), "0010000C
+").unwrap();
+
+        let notes = std::sync::Mutex::new(Vec::new());
+        generate(&path, |_| dir.clone(), None, Mods::default(), &|event| {
+            if let Event::Note(note) = event {
+                notes.lock().unwrap().push(note);
+            }
+        })
+        .unwrap();
+        let notes = notes.into_inner().unwrap();
+        assert!(notes.iter().any(|note| note.starts_with("1 of the places")), "{notes:?}");
+
+        std::fs::remove_dir_all(dir).unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn hints_come_from_the_first_dir_that_has_a_file() {
+        let root = std::env::temp_dir().join(format!("3dsrecomp-hint-dirs-{}", std::process::id()));
+        let (out, installed) = (root.join("out"), root.join("installed"));
+        std::fs::create_dir_all(&out).unwrap();
+        std::fs::create_dir_all(&installed).unwrap();
+        let file = |dir: &Path| dir.join(abi::library_name(1)).with_extension("hints");
+        std::fs::write(file(&installed), "00200000
+").unwrap();
+        let dirs = [Some(out.as_path()), None, Some(installed.as_path())];
+
+        assert_eq!(hints_from(&dirs, 1), [0x0020_0000]);
+        std::fs::write(file(&out), "00100000
+").unwrap();
+        assert_eq!(hints_from(&dirs, 1), [0x0010_0000]);
+
+        std::fs::remove_dir_all(root).unwrap();
     }
 }
